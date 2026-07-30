@@ -23,8 +23,7 @@ def future_mask(seq_length):
 class DDKC(nn.Module):
     def __init__(self, num_items, num_skills, embed_size, num_attn_layers, num_heads,
                  encode_pos, max_pos, drop_prob):
-        """Self-attentive knowledge tracing.
-
+        """
         Arguments:
             num_items (int): number of items
             num_skills (int): number of skills
