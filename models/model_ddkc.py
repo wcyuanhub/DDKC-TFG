@@ -98,31 +98,28 @@ class DDKC(nn.Module):
         return c_t, c_t_weight
 
     def kt_perception(self, c_t, skill_input=None, delta_t=None):
-        c_1 = c_t.unsqueeze(2)  # [batch, L, 1, 128]
-        c_2 = torch.cat((c_t[:, 1:, :], c_t[:, :1, :]), dim=1).unsqueeze(2)
+        B, L, D = c_t.shape
+        c_1 = c_t.reshape(B * L, 1, D)
+        c_2 = torch.cat((c_t[:, 1:, :], c_t[:, :1, :]), dim=1).reshape(B * L, 1, D)
 
-        use_fg = (delta_t is not None) and (skill_input is not None)
-        if use_fg:
-            dt_shifted = torch.cat((delta_t[:, 1:], torch.zeros_like(delta_t[:, :1])), dim=1)
-            sk_shifted = torch.cat((skill_input[:, 1:], skill_input[:, :1]), dim=1).long()
+        h_i = self.SA_KT(c_1)[0]  # [B*L, 1, 128]
+        h_j = self.SA_KT(c_2)[0]  # [B*L, 1, 128]
 
-        ys = []
-        for j in range(c_1.shape[0]):
-            h_i = self.SA_KT(c_1[j])[0]  # [L, 1, 128]
-            h_j = self.SA_KT(c_2[j])[0]  # [L, 1, 128]
-            if use_fg:
-                h_i = self.forget_gate(h_i, sk_shifted[j], dt_shifted[j].unsqueeze(-1))
-            h_ij = self.IA_KT(h_i, h_j)[0]
-            y_i = self.SA_KT(h_ij)[0].squeeze(1).unsqueeze(0)
-            ys.append(y_i)
-        return torch.cat(ys, dim=0)
+        if (delta_t is not None) and (skill_input is not None):
+            dt_shifted = torch.cat((delta_t[:, 1:], torch.zeros_like(delta_t[:, :1])), dim=1).reshape(B * L, 1)
+            sk_shifted = torch.cat((skill_input[:, 1:], skill_input[:, :1]), dim=1).long().reshape(B * L)
+            h_i = self.forget_gate(h_i, sk_shifted, dt_shifted)
+
+        h_ij = self.IA_KT(h_i, h_j)[0]
+        y = self.SA_KT(h_ij)[0].reshape(B, L, D)
+        return y
 
     def forward(self, item_input, skill_input, label_input, d_count=None, d_correct=None,
                 d_skill_correct=None, pre_weight=None, delta_t=None):
         dyn_compre_difficulty, compre_difficulty, compre_difficulties = self.get_dyn_diff(
             d_count, d_correct, d_skill_correct
         )
-        mean_dyn_compre_difficulty = dyn_compre_difficulty.mean().item()
+        mean_dyn_compre_difficulty = 0.0 if self.training else dyn_compre_difficulty.mean().item()
 
         item_inputs, skill_inputs = self.get_embs(item_input, skill_input)
         pre_labelout = self.label_embeds(label_input.long())
