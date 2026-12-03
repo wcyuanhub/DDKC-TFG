@@ -14,24 +14,25 @@ def future_mask(seq_length):
 
 
 class TimeForgettingGate(nn.Module):
-    def __init__(self, num_skills: int, hidden_dim: int = 128, init_val: float = -2.0):
+    def __init__(self, num_skills: int, hidden_dim: int = 128, init_val: float = -4.5):
         super().__init__()
         self.decay_rate = nn.Embedding(num_skills + 1, 1, padding_idx=0)
         nn.init.constant_(self.decay_rate.weight, init_val)
         with torch.no_grad():
             self.decay_rate.weight[0].zero_()
-        self.base_state = nn.Parameter(torch.zeros(1, 1, hidden_dim))
+        self.forget_proj = nn.Linear(hidden_dim, hidden_dim)
 
     def forward(self, h_prev: torch.Tensor, skill_ids: torch.Tensor, delta_t: torch.Tensor):
         """
-        h_prev:    [L, 1, 128]
-        skill_ids: [L]
-        delta_t:   [L, 1] (hours)
+        h_prev:    [N, 1, 128]
+        skill_ids: [N]
+        delta_t:   [N, 1] (hours)
         """
-        tau = torch.log1p(torch.clamp(delta_t, min=0.0)).unsqueeze(-1)  # [L, 1, 1]
-        lam = F.softplus(self.decay_rate(skill_ids)).unsqueeze(-1)      # [L, 1, 1]
-        f = torch.exp(-lam * tau)                                       # [L, 1, 1]
-        h_tilde = f * h_prev + (1.0 - f) * self.base_state              # [L, 1, 128]
+        tau = torch.log1p(torch.clamp(delta_t, min=0.0)).unsqueeze(-1)  # [N, 1, 1]
+        lam = F.softplus(self.decay_rate(skill_ids)).unsqueeze(-1)      # [N, 1, 1]
+        f = torch.exp(-lam * tau)                                       # [N, 1, 1]
+        h_base = self.forget_proj(h_prev)                               # [N, 1, 128]
+        h_tilde = f * h_prev + (1.0 - f) * h_base                       # [N, 1, 128]
         return h_tilde
 
 

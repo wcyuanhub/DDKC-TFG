@@ -16,7 +16,7 @@ parser.add_argument('--loss_ratio', type=float, default=0.7, help='alpha for joi
 
 # TODO: Time Forgetting Gate Config
 parser.add_argument('--use_forgetting', type=str, default="True", help='whether to enable TimeForgettingGate')
-parser.add_argument('--forgetting_init', type=float, default=-2.0, help='initial raw decay_rate before Softplus')
+parser.add_argument('--forgetting_init', type=float, default=-4.5, help='initial raw decay_rate before Softplus')
 
 # TODO: Stable Learning Config
 parser.add_argument('--if_stableLearning', type=str, default="True", help='choose whether use stable learning')
