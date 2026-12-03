@@ -189,40 +189,134 @@ def prepare_kddcup10(data_name, min_interactions_per_user, kc_col_name, remove_n
     np.savetxt(os.path.join(data_path, "bkt_splits.txt"), bkt_split, fmt='%i')
 
 
+def _resolve_nips_raw_files(data_path, data_name):
+    """Locate raw NIPS2020 Task 3 & 4 files or a pre-merged CSV."""
+    search_roots = [
+        data_path,
+        os.path.join(data_path, "NIPS2020", "public_data"),
+        os.path.join("..", "data", data_name),
+        os.path.join("..", "data", data_name, "NIPS2020", "public_data"),
+    ]
+
+    def _find_first(rel_candidates):
+        for root in search_roots:
+            for rel in rel_candidates:
+                p = os.path.join(root, rel)
+                if os.path.exists(p):
+                    return p
+        return None
+
+    train_file = _find_first(["train_task_3_4.csv", os.path.join("train_data", "train_task_3_4.csv")])
+    ans_file = _find_first(["answer_metadata_task_3_4.csv", os.path.join("metadata", "answer_metadata_task_3_4.csv")])
+    q_file = _find_first(["question_metadata_task_3_4.csv", os.path.join("metadata", "question_metadata_task_3_4.csv")])
+    subj_file = _find_first(["subject_metadata.csv", os.path.join("metadata", "subject_metadata.csv")])
+
+    if all([train_file, ans_file, q_file, subj_file]):
+        return "raw_nips2020", (train_file, ans_file, q_file, subj_file)
+
+    premerged = _find_first(["prelevel_data_train.csv", "data.csv"])
+    if premerged is not None:
+        return "premerged", premerged
+
+    raise FileNotFoundError(
+        f"Could not find raw NIPS2020 Task 3 & 4 CSVs or prelevel_data_train.csv in {search_roots}"
+    )
+
+
 def prepare_nips(data_name, min_interactions_per_user=10, remove_nan_skills=True, train_split=0.8):
+    import ast
+
     data_path = os.path.join("data", data_name)
     os.makedirs(data_path, exist_ok=True)
-    raw_file = _resolve_raw_file(data_path, data_name, ["prelevel_data_train.csv", "data.csv"])
-    data = pd.read_csv(raw_file, encoding="ISO-8859-1", low_memory=False)
+    mode, found = _resolve_nips_raw_files(data_path, data_name)
 
-    df = data.rename(columns={
-        "answer_timestamp": "timestamp",
-        "UserId": "user_id",
-        "QuestionId": "item_id",
-        "SubjectId_level3_str": "skill_id",
-        "IsCorrect": "correct"
-    })
-    df["timestamp"] = df["timestamp"] - df["timestamp"].min()
-    df = df[df["correct"].isin([0, 1])].copy()
-    df["correct"] = df["correct"].astype(np.int32)
+    if mode == "raw_nips2020":
+        train_file, ans_file, q_file, subj_file = found
+        train_df = pd.read_csv(train_file, usecols=["QuestionId", "UserId", "AnswerId", "IsCorrect"])
+        ans_df = pd.read_csv(ans_file, usecols=["AnswerId", "DateAnswered"])
+        q_df = pd.read_csv(q_file, usecols=["QuestionId", "SubjectId"])
+        subj_df = pd.read_csv(subj_file, usecols=["SubjectId", "Level"])
 
-    if remove_nan_skills:
-        df = df[~df["skill_id"].isnull()].copy()
+        df = train_df.merge(ans_df, on="AnswerId", how="inner")
+        df["dt"] = pd.to_datetime(df["DateAnswered"], errors="coerce")
+        df = df[df["dt"].notna()].copy()
+        df["timestamp"] = (df["dt"] - df["dt"].min()).dt.total_seconds().astype(np.int64)
+
+        df = df.rename(columns={
+            "UserId": "user_id",
+            "QuestionId": "orig_item_id",
+            "IsCorrect": "correct",
+        })
+        df = df[df["correct"].isin([0, 1])].copy()
+        df["correct"] = df["correct"].astype(np.int32)
+
+        level3_subjects = set(subj_df.loc[subj_df["Level"] == 3, "SubjectId"].dropna().astype(int).tolist())
+        q_to_skills = {}
+        for qid, s_str in zip(q_df["QuestionId"], q_df["SubjectId"]):
+            try:
+                sids = [int(x) for x in ast.literal_eval(str(s_str))]
+            except Exception:
+                sids = []
+            lvl3 = [sid for sid in sids if sid in level3_subjects]
+            if not lvl3 and sids:
+                lvl3 = [sids[-1]]
+            q_to_skills[int(qid)] = lvl3
+
+        df["skill_list"] = df["orig_item_id"].map(lambda x: q_to_skills.get(int(x), []))
+        if remove_nan_skills:
+            df = df[df["skill_list"].map(len) > 0].copy()
+        else:
+            df["skill_list"] = df["skill_list"].map(lambda x: x if len(x) > 0 else [-1])
+
+        df.drop_duplicates(subset=["AnswerId"], inplace=True)
+        df = df.groupby("user_id").filter(lambda x: len(x) >= min_interactions_per_user).copy()
+
+        df["user_id"] = np.unique(df["user_id"], return_inverse=True)[1]
+        unique_orig_items, inv_items = np.unique(df["orig_item_id"], return_inverse=True)
+        df["item_id"] = inv_items
+
+        all_skills = sorted({sid for qid in unique_orig_items for sid in q_to_skills.get(int(qid), [-1])})
+        skill2idx = {sid: i for i, sid in enumerate(all_skills)}
+        Q_mat = np.zeros((len(unique_orig_items), len(all_skills)))
+        for item_idx, orig_qid in enumerate(unique_orig_items):
+            sids = q_to_skills.get(int(orig_qid), [])
+            if not sids and not remove_nan_skills:
+                sids = [-1]
+            for sid in sids:
+                Q_mat[item_idx, skill2idx[sid]] = 1
+
+        unique_skill_ids = np.unique(Q_mat, axis=0, return_inverse=True)[1]
+        df["skill_id"] = unique_skill_ids[df["item_id"]]
     else:
-        df.loc[df["skill_id"].isnull(), "skill_id"] = -1
+        data = pd.read_csv(found, encoding="ISO-8859-1", low_memory=False)
+        df = data.rename(columns={
+            "answer_timestamp": "timestamp",
+            "UserId": "user_id",
+            "QuestionId": "item_id",
+            "SubjectId_level3_str": "skill_id",
+            "IsCorrect": "correct"
+        })
+        df["timestamp"] = df["timestamp"] - df["timestamp"].min()
+        df = df[df["correct"].isin([0, 1])].copy()
+        df["correct"] = df["correct"].astype(np.int32)
 
-    df = df.groupby("user_id").filter(lambda x: len(x) >= min_interactions_per_user).copy()
+        if remove_nan_skills:
+            df = df[~df["skill_id"].isnull()].copy()
+        else:
+            df.loc[df["skill_id"].isnull(), "skill_id"] = -1
 
-    df["user_id"] = np.unique(df["user_id"], return_inverse=True)[1]
-    df["item_id"] = np.unique(df["item_id"], return_inverse=True)[1]
-    df["skill_id"] = np.unique(df["skill_id"], return_inverse=True)[1]
+        df = df.groupby("user_id").filter(lambda x: len(x) >= min_interactions_per_user).copy()
 
-    Q_mat = np.zeros((len(df["item_id"].unique()), len(df["skill_id"].unique())))
-    for item_id, skill_id in df[["item_id", "skill_id"]].values:
-        Q_mat[item_id, skill_id] = 1
+        df["user_id"] = np.unique(df["user_id"], return_inverse=True)[1]
+        df["item_id"] = np.unique(df["item_id"], return_inverse=True)[1]
+        df["skill_id"] = np.unique(df["skill_id"], return_inverse=True)[1]
 
-    unique_skill_ids = np.unique(Q_mat, axis=0, return_inverse=True)[1]
-    df["skill_id"] = unique_skill_ids[df["item_id"]]
+        Q_mat = np.zeros((len(df["item_id"].unique()), len(df["skill_id"].unique())))
+        for item_id, skill_id in df[["item_id", "skill_id"]].values:
+            Q_mat[item_id, skill_id] = 1
+
+        unique_skill_ids = np.unique(Q_mat, axis=0, return_inverse=True)[1]
+        df["skill_id"] = unique_skill_ids[df["item_id"]]
 
     df.sort_values(by="timestamp", inplace=True)
     df = pd.concat([u_df for _, u_df in df.groupby("user_id")])
@@ -240,6 +334,7 @@ def prepare_nips(data_name, min_interactions_per_user=10, remove_nan_skills=True
     train_df.to_csv(os.path.join(data_path, "preprocessed_data_train.csv"), sep="\t", index=False)
     test_df.to_csv(os.path.join(data_path, "preprocessed_data_test.csv"), sep="\t", index=False)
     df.to_csv(os.path.join(data_path, "preprocessed_data.csv"), sep="\t", index=False)
+    print(f"Prepared {data_name}: {df['user_id'].nunique()} users, {df['item_id'].nunique()} items, {df['skill_id'].nunique()} skills, {len(df)} interactions.")
 
 
 if __name__ == "__main__":
