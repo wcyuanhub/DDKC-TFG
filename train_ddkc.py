@@ -77,7 +77,7 @@ def trains(train_data, val_data, test_data, model, optimizer, saver, num_epochs,
     alpha = float(args.loss_ratio)
 
     val_batches = prepare_batches(val_data, batch_size, randomize=False)
-    pre_features = torch.zeros(batch_size, 128).cuda()
+    pre_features = torch.zeros(batch_size, 128, 1).cuda()
     pre_weight1 = torch.ones(batch_size, 1).cuda()
 
     patience = 10
@@ -107,11 +107,12 @@ def trains(train_data, val_data, test_data, model, optimizer, saver, num_epochs,
                     _, c_t_det, _, _, _ = model(
                         item_in, skill_in, label_in, d_cnt, d_cor, d_sc, delta_t=dt_arg
                     )
-                    c_feat = c_t_det.mean(dim=1)  # [batch, 128]
+                    c_feat = c_t_det.mean(dim=1).unsqueeze(-1)  # [batch, 128, 1]
                 w_sl, pre_weight1, _ = weight_learner(
                     c_feat, pre_features, pre_weight1, args, global_epoch=epoch, iter=step
                 )
-                pre_features = pre_features * args.presave_ratio + c_feat.detach() * (1 - args.presave_ratio)
+                pre_weight1 = pre_weight1.detach()
+                pre_features = (pre_features * args.presave_ratio + c_feat.detach() * (1 - args.presave_ratio)).detach()
                 w_sl_norm = torch.softmax(w_sl.detach(), dim=0) * item_in.size(0)
                 logits = model(
                     item_in, skill_in, label_in, d_cnt, d_cor, d_sc, pre_weight=w_sl_norm, delta_t=dt_arg
