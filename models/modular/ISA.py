@@ -114,7 +114,7 @@ class MultiheadAttention(nn.Module):
 
         attention_weights = torch.softmax(attention, dim=-1)
         attention = self.do(attention_weights)
-        attention_weights = attention_weight2.detach().cpu()
+        attention_weights = attention_weight2.detach()
 
         x = torch.matmul(attention, V)
         x = x.permute(0, 2, 1, 3).contiguous()
