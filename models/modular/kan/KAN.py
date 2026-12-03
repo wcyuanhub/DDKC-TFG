@@ -1326,4 +1326,4 @@ class KAN(nn.Module):
         --------
             None
         '''
-        self.load_state_dict(torch.load(folder + '/' + name))
+        self.load_state_dict(torch.load(folder + '/' + name, weights_only=False))

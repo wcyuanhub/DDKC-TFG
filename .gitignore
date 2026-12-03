@@ -1,0 +1,25 @@
+# Python & macOS
+__pycache__/
+*.py[cod]
+*.pyo
+.DS_Store
+
+# Training logs & new checkpoints (keep save/as09 tracked)
+runs/
+save/*
+!save/as09/
+!save/as09/**
+*.pt
+*.log
+
+# Large datasets (keep data/assistments09 tracked)
+data/assistments12/
+data/assistments15/
+data/assistments17/
+data/algebra05/
+data/bridge_algebra06/
+data/nips34/
+data/*/prelevel_data_*
+data/*/preprocessed_data*
+!data/assistments09/
+!data/assistments09/**
