@@ -14,12 +14,14 @@ def future_mask(seq_length):
 
 
 class TimeForgettingGate(nn.Module):
-    def __init__(self, num_skills: int, hidden_dim: int = 128, init_val: float = -4.5):
+    def __init__(self, num_skills: int, hidden_dim: int = 128, init_val: float = -3.0, mode: str = 'adaptive'):
         super().__init__()
+        self.mode = mode
         self.decay_rate = nn.Embedding(num_skills + 1, 1, padding_idx=0)
         nn.init.constant_(self.decay_rate.weight, init_val)
         with torch.no_grad():
             self.decay_rate.weight[0].zero_()
+        self.global_decay = nn.Parameter(torch.tensor([init_val], dtype=torch.float32))
         self.forget_proj = nn.Linear(hidden_dim, hidden_dim)
 
     def forward(self, h_prev: torch.Tensor, skill_ids: torch.Tensor, delta_t: torch.Tensor):
@@ -29,8 +31,13 @@ class TimeForgettingGate(nn.Module):
         delta_t:   [N, 1] (hours)
         """
         tau = torch.log1p(torch.clamp(delta_t, min=0.0)).unsqueeze(-1)  # [N, 1, 1]
-        lam = F.softplus(self.decay_rate(skill_ids)).unsqueeze(-1)      # [N, 1, 1]
+        if self.mode == 'global':
+            lam = F.softplus(self.global_decay).view(1, 1, 1).expand(skill_ids.shape[0], 1, 1)
+        else:
+            lam = F.softplus(self.decay_rate(skill_ids)).unsqueeze(-1)  # [N, 1, 1]
         f = torch.exp(-lam * tau)                                       # [N, 1, 1]
+        if self.mode == 'zero_base':
+            return f * h_prev                                           # [N, 1, 128]
         h_base = self.forget_proj(h_prev)                               # [N, 1, 128]
         h_tilde = f * h_prev + (1.0 - f) * h_base                       # [N, 1, 128]
         return h_tilde
@@ -62,7 +69,8 @@ class DDKC(nn.Module):
         self.forget_gate = TimeForgettingGate(
             num_skills=num_skills,
             hidden_dim=128,
-            init_val=getattr(args, 'forgetting_init', -2.0),
+            init_val=getattr(args, 'forgetting_init', -3.0),
+            mode=getattr(args, 'forgetting_mode', 'adaptive'),
         )
 
         # Linear out

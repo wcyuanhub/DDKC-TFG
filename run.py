@@ -113,8 +113,12 @@ def run_evaluation(model, test_batches, test_df):
             )
 
     if use_fg and hasattr(model, "forget_gate"):
-        lam = F.softplus(model.forget_gate.decay_rate.weight[1:]).detach().cpu()
-        print(f"Learned lambda_c (min/mean/max): {lam.min():.4f} / {lam.mean():.4f} / {lam.max():.4f}")
+        if getattr(model.forget_gate, "mode", "adaptive") == "global":
+            lam_g = F.softplus(model.forget_gate.global_decay).item()
+            print(f"Learned global lambda: {lam_g:.4f}")
+        else:
+            lam = F.softplus(model.forget_gate.decay_rate.weight[1:]).detach().cpu()
+            print(f"Learned lambda_c (min/mean/max): {lam.min():.4f} / {lam.mean():.4f} / {lam.max():.4f}")
 
     return y_true, y_pred
 
@@ -173,13 +177,14 @@ if __name__ == "__main__":
     ckpt_path = model_pkl if os.path.exists(model_pkl) else model_pt
     state_dict = torch.load(ckpt_path, map_location=device, weights_only=False)
     has_fg_keys = any(k.startswith("forget_gate.") for k in state_dict.keys())
+    incompat = model.load_state_dict(state_dict, strict=False)
+    allowed_missing = {"forget_gate.global_decay"} if has_fg_keys else None
     if has_fg_keys:
-        model.load_state_dict(state_dict, strict=True)
+        bad_missing = [k for k in incompat.missing_keys if k not in allowed_missing]
     else:
-        incompat = model.load_state_dict(state_dict, strict=False)
-        non_fg_missing = [k for k in incompat.missing_keys if not k.startswith("forget_gate.")]
-        if non_fg_missing or incompat.unexpected_keys:
-            raise RuntimeError(f"Checkpoint mismatch: missing={non_fg_missing}, unexpected={incompat.unexpected_keys}")
+        bad_missing = [k for k in incompat.missing_keys if not k.startswith("forget_gate.")]
+    if bad_missing or incompat.unexpected_keys:
+        raise RuntimeError(f"Checkpoint mismatch: missing={bad_missing}, unexpected={incompat.unexpected_keys}")
 
     test_batches = prepare_batches(test_data, args.batch_size, randomize=False)
     y_true, y_pred = run_evaluation(model, test_batches, test_df)
