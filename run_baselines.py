@@ -372,6 +372,7 @@ def main():
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--patience", type=int, default=8)
+    parser.add_argument("--out_dir", type=str, default=".")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -435,7 +436,8 @@ def main():
     df_res = pd.DataFrame(rows)
     print("=== Baseline Summary ===")
     print(df_res.to_string(index=False))
-    df_res.to_csv(f"baseline_results_{args.dataset}.csv", index=False)
+    os.makedirs(args.out_dir, exist_ok=True)
+    df_res.to_csv(os.path.join(args.out_dir, f"baseline_results_{args.dataset}.csv"), index=False)
 
 
 if __name__ == "__main__":
