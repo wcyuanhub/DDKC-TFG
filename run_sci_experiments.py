@@ -3,7 +3,7 @@
 SCI Q3 Experiment Suite for DDKC-TFG:
   1) 5-seed paired significance tests (DDKC Base vs DDKC-TFG: paired t-test & Wilcoxon p-values)
   2) Hyperparameter sensitivity (forgetting_init theta_c & loss_ratio alpha)
-  3) Parameter count (M) & per-epoch / inference runtime profiling
+  3) Live streaming output + incremental CSV saving + checkpoint resume
 """
 import argparse
 import os
@@ -27,7 +27,7 @@ def run_ddkc(dataset, use_fg, seed, savedir, batch_size, num_epochs, loss_ratio,
     os.makedirs(savedir, exist_ok=True)
     has_ckpt = os.path.exists(os.path.join(savedir, "model.pkl")) or os.path.exists(os.path.join(savedir, "model.pt"))
     cmd = [
-        sys.executable, "run.py",
+        sys.executable, "-u", "run.py",
         "--dataset", dataset,
         "--eval", "True" if has_ckpt else "False",
         "--use_forgetting", str(use_fg),
@@ -38,15 +38,31 @@ def run_ddkc(dataset, use_fg, seed, savedir, batch_size, num_epochs, loss_ratio,
         "--loss_ratio", str(loss_ratio),
         "--savedir", savedir,
     ]
-    print(">>> Running:", " ".join(cmd))
+    print(">>> Running:", " ".join(cmd), flush=True)
     t0 = time.time()
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+
+    lines = []
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, bufsize=1, env=env
+    )
+    for line in proc.stdout:
+        lines.append(line)
+        # Print key progress lines live without flooding tqdm carriage returns
+        stripped = line.strip()
+        if any(k in stripped for k in (
+            "Epoch", "epoch", "val_auc", "Val", "AUC", "ACC", "MAE", "RMSE",
+            "Stratum", "Learned", "Prelevel", "Begin", "Traceback", "Error", "Exception"
+        )):
+            print(stripped, flush=True)
+    proc.wait()
     elapsed = time.time() - t0
+    out = "".join(lines)
     if proc.returncode != 0:
-        print(proc.stdout[-1500:])
-        print(proc.stderr[-1500:])
-        raise RuntimeError(f"Command failed: {' '.join(cmd)}")
-    out = proc.stdout
+        print(out[-2000:], flush=True)
+        raise RuntimeError(f"Command failed (code={proc.returncode}): {' '.join(cmd)}")
 
     def _grab(pattern, default=float("nan")):
         m = re.search(pattern, out)
@@ -65,6 +81,7 @@ def run_ddkc(dataset, use_fg, seed, savedir, batch_size, num_epochs, loss_ratio,
 
 def run_5seed_stats(dataset, seeds=(0, 1, 2, 3, 4)):
     cfg = DATASET_DEFAULTS[dataset]
+    csv_path = f"sci_5seed_{dataset}.csv"
     rows = []
     for seed in seeds:
         base_res = run_ddkc(
@@ -73,6 +90,7 @@ def run_5seed_stats(dataset, seeds=(0, 1, 2, 3, 4)):
         )
         base_res.update({"Dataset": dataset, "Model": "DDKC_Base", "Seed": seed})
         rows.append(base_res)
+        pd.DataFrame(rows).to_csv(csv_path, index=False)
 
         tfg_res = run_ddkc(
             dataset, True, seed, f"save/sci_{dataset}_tfg_s{seed}",
@@ -80,15 +98,15 @@ def run_5seed_stats(dataset, seeds=(0, 1, 2, 3, 4)):
         )
         tfg_res.update({"Dataset": dataset, "Model": "DDKC_TFG", "Seed": seed})
         rows.append(tfg_res)
+        pd.DataFrame(rows).to_csv(csv_path, index=False)
 
     df = pd.DataFrame(rows)
-    df.to_csv(f"sci_5seed_{dataset}.csv", index=False)
-    print(f"\n=== 5-Seed Results ({dataset}) ===")
-    print(df.to_string(index=False))
+    print(f"\n=== 5-Seed Results ({dataset}) ===", flush=True)
+    print(df.to_string(index=False), flush=True)
 
     base_df = df[df["Model"] == "DDKC_Base"].sort_values("Seed")
     tfg_df = df[df["Model"] == "DDKC_TFG"].sort_values("Seed")
-    print(f"\n=== Statistical Significance ({dataset}, n={len(seeds)} seeds) ===")
+    print(f"\n=== Statistical Significance ({dataset}, n={len(seeds)} seeds) ===", flush=True)
     for metric in ["AUC", "ACC", "RMSE", "gt24h_AUC", "gt24h_ACC"]:
         b = base_df[metric].values
         t = tfg_df[metric].values
@@ -101,14 +119,15 @@ def run_5seed_stats(dataset, seeds=(0, 1, 2, 3, 4)):
             p_w = float("nan")
         print(
             f"{metric:10s} | Base={b.mean():.5f}±{b.std():.5f} | "
-            f"TFG={t.mean():.5f}±{t.std():.5f} | paired t p={p_t:.4g}, Wilcoxon p={p_w:.4g}"
+            f"TFG={t.mean():.5f}±{t.std():.5f} | paired t p={p_t:.4g}, Wilcoxon p={p_w:.4g}",
+            flush=True
         )
 
 
 def run_sensitivity(dataset):
     cfg = DATASET_DEFAULTS[dataset]
+    csv_path = f"sci_sensitivity_{dataset}.csv"
     rows = []
-    # 1) theta_c init sensitivity
     for th in [-1.0, -2.0, -3.0, -4.0, -5.0]:
         res = run_ddkc(
             dataset, True, 0, f"save/sci_sens_{dataset}_th{th}",
@@ -116,8 +135,8 @@ def run_sensitivity(dataset):
         )
         res.update({"Dataset": dataset, "Sweep": "forgetting_init", "Value": th})
         rows.append(res)
+        pd.DataFrame(rows).to_csv(csv_path, index=False)
 
-    # 2) loss_ratio alpha sensitivity
     for al in [0.5, 0.7, 0.8, 0.9]:
         res = run_ddkc(
             dataset, True, 0, f"save/sci_sens_{dataset}_al{al}",
@@ -125,20 +144,22 @@ def run_sensitivity(dataset):
         )
         res.update({"Dataset": dataset, "Sweep": "loss_ratio", "Value": al})
         rows.append(res)
+        pd.DataFrame(rows).to_csv(csv_path, index=False)
 
     df = pd.DataFrame(rows)
-    df.to_csv(f"sci_sensitivity_{dataset}.csv", index=False)
-    print(f"\n=== Sensitivity Results ({dataset}) ===")
-    print(df.to_string(index=False))
+    print(f"\n=== Sensitivity Results ({dataset}) ===", flush=True)
+    print(df.to_string(index=False), flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset", type=str, required=True, choices=list(DATASET_DEFAULTS.keys()))
     parser.add_argument("--mode", type=str, default="all", choices=["stats", "sensitivity", "all"])
+    parser.add_argument("--seeds", type=str, default="0,1,2,3,4")
     args = parser.parse_args()
 
+    seeds = tuple(int(s.strip()) for s in args.seeds.split(",") if s.strip())
     if args.mode in ("stats", "all"):
-        run_5seed_stats(args.dataset)
+        run_5seed_stats(args.dataset, seeds=seeds)
     if args.mode in ("sensitivity", "all"):
         run_sensitivity(args.dataset)
