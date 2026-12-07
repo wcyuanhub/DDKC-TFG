@@ -55,7 +55,8 @@ def run_ddkc(dataset, use_fg, seed, savedir, batch_size, num_epochs, loss_ratio,
     for line in proc.stdout:
         lines.append(line)
         stripped = line.strip()
-        if "|" in stripped or "it/s" in stripped or "%|" in stripped:
+        # Skip tqdm progress bar lines only (do NOT drop lines containing ' | lambda')
+        if "it/s" in stripped or "%|" in stripped or "s/it" in stripped:
             continue
         if any(k in stripped for k in (
             "Epoch", "Val AUC", "AUC:", "ACC:", "MAE:", "RMSE:",
