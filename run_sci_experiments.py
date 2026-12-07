@@ -50,11 +50,13 @@ def run_ddkc(dataset, use_fg, seed, savedir, batch_size, num_epochs, loss_ratio,
     )
     for line in proc.stdout:
         lines.append(line)
-        # Print key progress lines live without flooding tqdm carriage returns
         stripped = line.strip()
+        # Skip tqdm progress bar lines completely
+        if "|" in stripped or "it/s" in stripped or "%|" in stripped:
+            continue
         if any(k in stripped for k in (
-            "Epoch", "epoch", "val_auc", "Val", "AUC", "ACC", "MAE", "RMSE",
-            "Stratum", "Learned", "Prelevel", "Begin", "Traceback", "Error", "Exception"
+            "Epoch", "Val AUC", "AUC:", "ACC:", "MAE:", "RMSE:",
+            "Stratum", "Learned", "Prelevel", "Begin Evaluation", "Traceback", "Error", "Exception"
         )):
             print(stripped, flush=True)
     proc.wait()
