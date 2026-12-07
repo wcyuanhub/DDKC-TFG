@@ -25,9 +25,11 @@ DATASET_DEFAULTS = {
 
 def run_ddkc(dataset, use_fg, seed, savedir, batch_size, num_epochs, loss_ratio, forgetting_init=-3.0):
     os.makedirs(savedir, exist_ok=True)
+    has_ckpt = os.path.exists(os.path.join(savedir, "model.pkl")) or os.path.exists(os.path.join(savedir, "model.pt"))
     cmd = [
         sys.executable, "run.py",
         "--dataset", dataset,
+        "--eval", "True" if has_ckpt else "False",
         "--use_forgetting", str(use_fg),
         "--forgetting_init", str(forgetting_init),
         "--seed", str(seed),
