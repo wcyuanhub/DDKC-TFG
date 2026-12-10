@@ -6,7 +6,9 @@ __pycache__/
 
 # Training logs & new checkpoints (keep save/as09 tracked)
 runs/
+runs_causal/
 save/*
+save_causal/
 !save/as09/
 !save/as09/**
 *.pt
