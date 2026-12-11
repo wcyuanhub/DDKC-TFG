@@ -1,9 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-Unified baseline runner (DKT, DKT-Forgetting, DKVMN, SAKT, AKT, FoLiBiKT)
-on the exact same preprocessed_data_train.csv / preprocessed_data_test.csv splits as DDKC.
+Unified strictly-causal baseline runner (DKT, DKT-Forgetting, DKVMN, SAKT, AKT, FoLiBiKT)
+aligned 1:1 with data/data_process_causal.py and run_causal.py:
+  - Identical user-level train/val split (zero student overlap between train, val, and test)
+  - Identical per-user chronological mergesort + float64 timestamp differencing
+  - Identical stratified evaluation metrics (AUC, ACC, MAE, RMSE, ECE, Brier,
+    first_exposure, skill_le1h, skill_1h_24h, skill_gt24h, le24h, gt24h)
+  - Multi-seed support with progressive CSV persistence and mean/std summary
 """
 import argparse
+import json
 import math
 import os
 import random
@@ -14,8 +20,22 @@ import pandas as pd
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from sklearn.metrics import accuracy_score, mean_absolute_error, mean_squared_error, roc_auc_score
-from torch.nn.utils.rnn import pad_sequence
+from sklearn.metrics import (
+    accuracy_score,
+    brier_score_loss,
+    mean_absolute_error,
+    mean_squared_error,
+    roc_auc_score,
+)
+
+from data.data_process_causal import build_sequences, make_batches
+from run_causal import _stratum_metrics, compute_ece, resolve_device
+
+DATASET_DEFAULTS = {
+    "assistments17": {"batch_size": 64, "num_epochs": 30},
+    "algebra05": {"batch_size": 64, "num_epochs": 25},
+    "nips34": {"batch_size": 32, "num_epochs": 40},
+}
 
 
 def set_seed(seed: int):
@@ -26,89 +46,55 @@ def set_seed(seed: int):
         torch.cuda.manual_seed_all(seed)
 
 
-def load_sequences(dataset: str, max_length: int):
-    train_df = pd.read_csv(os.path.join("data", dataset, "preprocessed_data_train.csv"), sep="\t")
-    test_df = pd.read_csv(os.path.join("data", dataset, "preprocessed_data_test.csv"), sep="\t")
-    full_df = pd.read_csv(os.path.join("data", dataset, "preprocessed_data.csv"), sep="\t")
+def load_baseline_dataset(
+    dataset: str,
+    max_length: int = 200,
+    val_ratio: float = 0.2,
+    seed: int = 0,
+    max_users: int = None,
+):
+    """
+    Load train/val/test sequences using the exact same user-level split, chronological sorting,
+    and float64 timestamp feature pipeline as data_process_causal.load_dataset().
+    """
+    data_dir = os.path.join("data", dataset)
+    train_full = pd.read_csv(os.path.join(data_dir, "preprocessed_data_train.csv"), sep="\t")
+    test_df = pd.read_csv(os.path.join(data_dir, "preprocessed_data_test.csv"), sep="\t")
+    full_df = pd.read_csv(
+        os.path.join(data_dir, "preprocessed_data.csv"),
+        sep="\t",
+        usecols=["item_id", "skill_id"],
+    )
     num_items = int(full_df["item_id"].max() + 1)
     num_skills = int(full_df["skill_id"].max() + 1)
 
-    def _df_to_chunks(df):
-        chunks = []
-        has_ts = "timestamp" in df.columns
-        for _, u_df in df.groupby("user_id", sort=False):
-            items = torch.tensor(u_df["item_id"].values, dtype=torch.long) + 1
-            skills = torch.tensor(u_df["skill_id"].values, dtype=torch.long) + 1
-            labels = torch.tensor(u_df["correct"].values, dtype=torch.long)
-            if has_ts:
-                ts = torch.tensor(u_df["timestamp"].values, dtype=torch.float32)
-                dt = torch.zeros_like(ts)
-                if len(ts) > 1:
-                    dt[1:] = torch.clamp(ts[1:] - ts[:-1], min=0.0) / 3600.0
-            else:
-                ts = torch.arange(len(items), dtype=torch.float32)
-                dt = torch.zeros(len(items), dtype=torch.float32)
+    rng = np.random.RandomState(seed)
+    users = train_full["user_id"].unique()
+    rng.shuffle(users)
+    if max_users is not None:
+        users = users[:max_users]
+        test_users = test_df["user_id"].unique()[: max(1, int(max_users * 0.25))]
+        test_df = test_df[test_df["user_id"].isin(test_users)]
+    n_val = int(len(users) * val_ratio)
+    val_df = train_full[train_full["user_id"].isin(users[:n_val])]
+    train_df = train_full[train_full["user_id"].isin(users[n_val:])]
 
-            # Same-concept elapsed time (hours) & cumulative repeat count
-            dt_skill = torch.zeros(len(items), dtype=torch.float32)
-            rep_cnt = torch.zeros(len(items), dtype=torch.float32)
-            last_ts_by_skill = {}
-            cnt_by_skill = {}
-            sk_np = skills.numpy()
-            ts_np = ts.numpy()
-            for idx_step, sk_val in enumerate(sk_np):
-                c = cnt_by_skill.get(int(sk_val), 0)
-                rep_cnt[idx_step] = float(c)
-                cnt_by_skill[int(sk_val)] = c + 1
-                if int(sk_val) in last_ts_by_skill:
-                    dt_skill[idx_step] = max(0.0, float(ts_np[idx_step] - last_ts_by_skill[int(sk_val)])) / 3600.0
-                last_ts_by_skill[int(sk_val)] = ts_np[idx_step]
+    # Baselines do not consume KAN difficulty features; pass zero placeholders to reuse exact causal chunking
+    tr_seqs = build_sequences(train_df, np.zeros((len(train_df), 3), dtype=np.float32), max_length)
+    va_seqs = build_sequences(val_df, np.zeros((len(val_df), 3), dtype=np.float32), max_length)
+    te_seqs = build_sequences(test_df, np.zeros((len(test_df), 3), dtype=np.float32), max_length)
 
-            prev_skills = torch.cat((torch.zeros(1, dtype=torch.long), skills[:-1]))
-            prev_items = torch.cat((torch.zeros(1, dtype=torch.long), items[:-1]))
-            prev_labels = torch.cat((torch.zeros(1, dtype=torch.long), labels[:-1]))
-
-            for ps, pi, pl, cs, ci, cl, d, ds, rc in zip(
-                torch.split(prev_skills, max_length),
-                torch.split(prev_items, max_length),
-                torch.split(prev_labels, max_length),
-                torch.split(skills, max_length),
-                torch.split(items, max_length),
-                torch.split(labels, max_length),
-                torch.split(dt, max_length),
-                torch.split(dt_skill, max_length),
-                torch.split(rep_cnt, max_length),
-            ):
-                chunks.append((ps, pi, pl, cs, ci, cl, d, ds, rc))
-        return chunks
-
-    train_all = _df_to_chunks(train_df)
-    random.shuffle(train_all)
-    split = int(0.8 * len(train_all))
-    train_data, val_data = train_all[:split], train_all[split:]
-    test_data = _df_to_chunks(test_df)
-    return train_data, val_data, test_data, num_items, num_skills
-
-
-def make_batches(data, batch_size: int, randomize: bool):
-    if randomize:
-        random.shuffle(data)
-    batches = []
-    for k in range(0, len(data), batch_size):
-        b = data[k:k + batch_size]
-        ps, pi, pl, cs, ci, cl, d, ds, rc = zip(*b)
-        batches.append((
-            pad_sequence(ps, batch_first=True, padding_value=0),
-            pad_sequence(pi, batch_first=True, padding_value=0),
-            pad_sequence(pl, batch_first=True, padding_value=0),
-            pad_sequence(cs, batch_first=True, padding_value=0),
-            pad_sequence(ci, batch_first=True, padding_value=0),
-            pad_sequence(cl, batch_first=True, padding_value=-1),
-            pad_sequence(d, batch_first=True, padding_value=0.0),
-            pad_sequence(ds, batch_first=True, padding_value=0.0),
-            pad_sequence(rc, batch_first=True, padding_value=0.0),
-        ))
-    return batches
+    meta = {
+        "num_items": num_items,
+        "num_skills": num_skills,
+        "n_train_users": int(train_df["user_id"].nunique()),
+        "n_val_users": int(val_df["user_id"].nunique()),
+        "n_test_users": int(test_df["user_id"].nunique()),
+        "n_train_rows": len(train_df),
+        "n_val_rows": len(val_df),
+        "n_test_rows": len(test_df),
+    }
+    return {"train": tr_seqs, "val": va_seqs, "test": te_seqs}, meta
 
 
 class DKT(nn.Module):
@@ -129,6 +115,7 @@ class DKT(nn.Module):
 
 class DKTForgetting(nn.Module):
     """Nagatani et al. (WWW 2019): DKT + elapsed time, same-skill time, repeat count."""
+
     def __init__(self, num_skills, embed_dim=128, time_dim=16, drop=0.2):
         super().__init__()
         self.num_skills = num_skills
@@ -140,11 +127,14 @@ class DKTForgetting(nn.Module):
 
     def forward(self, ps, pi, pl, cs, ci, dt=None, dt_skill=None, rep_cnt=None):
         inter_id = torch.where(ps > 0, ps + pl * self.num_skills, torch.zeros_like(ps))
-        t_feat = torch.stack([
-            torch.log1p(torch.clamp(dt, min=0.0)),
-            torch.log1p(torch.clamp(dt_skill, min=0.0)),
-            torch.log1p(torch.clamp(rep_cnt, min=0.0)),
-        ], dim=-1)
+        t_feat = torch.stack(
+            [
+                torch.log1p(torch.clamp(dt, min=0.0)),
+                torch.log1p(torch.clamp(dt_skill, min=0.0)),
+                torch.log1p(torch.clamp(rep_cnt, min=0.0)),
+            ],
+            dim=-1,
+        )
         t_emb = self.time_proj(t_feat)
         h, _ = self.lstm(torch.cat([self.inter_emb(inter_id), t_emb], dim=-1))
         logits = self.out(self.drop(torch.cat([h, t_emb], dim=-1)))
@@ -214,7 +204,7 @@ class SAKT(nn.Module):
         q = self.drop(self.s_emb(cs) + self.pos_emb(pos))
         kv = self.drop(self.inter_emb(inter_id) + self.pos_emb(pos))
         causal_mask = torch.triu(torch.ones(L, L, device=cs.device, dtype=torch.bool), diagonal=1)
-        attn_out, _ = self.attn(q, kv, kv, attn_mask=causal_mask)
+        attn_out, _ = self.attn(q, kv, kv, attn_mask=causal_mask, need_weights=False)
         x = self.norm1(q + self.drop(attn_out))
         x = self.norm2(x + self.drop(self.ffn(x)))
         return self.out(x).squeeze(-1)
@@ -268,6 +258,7 @@ class AKT(nn.Module):
 
 class FoLiBiKT(nn.Module):
     """Im et al. (CIKM 2023): AKT + Forgetting-aware Linear Bias on attention."""
+
     def __init__(self, num_items, num_skills, dim=128, n_heads=8, drop=0.2):
         super().__init__()
         self.num_skills = num_skills
@@ -336,108 +327,229 @@ def build_model(name, num_items, num_skills, max_length):
     raise ValueError(f"Unknown model: {name}")
 
 
-def evaluate(model, batches, device):
+def forward_baseline_batch(model: nn.Module, batch: dict, device: torch.device) -> torch.Tensor:
+    ps = batch["prev_skill"].to(device)
+    pi = batch["prev_item"].to(device)
+    pl = (batch["prev_resp"] == 2).long().to(device)
+    cs = batch["skill"].to(device)
+    ci = batch["item"].to(device)
+    dt = batch["dt_prev"].to(device)
+    dt_skill = batch["dt_skill"].to(device)
+    rep_cnt = batch["rep_skill"].to(device)
+    return model(ps, pi, pl, cs, ci, dt=dt, dt_skill=dt_skill, rep_cnt=rep_cnt)
+
+
+@torch.no_grad()
+def evaluate_baseline(model: nn.Module, batches: list, device: torch.device) -> dict:
     model.eval()
-    preds, trues, dts = [], [], []
-    with torch.no_grad():
-        for ps, pi, pl, cs, ci, cl, dt, ds, rc in batches:
-            logits = model(
-                ps.to(device), pi.to(device), pl.to(device), cs.to(device), ci.to(device),
-                dt=dt.to(device), dt_skill=ds.to(device), rep_cnt=rc.to(device)
-            )
-            mask = cl >= 0
-            preds.append(torch.sigmoid(logits[mask]).cpu().numpy())
-            trues.append(cl[mask].cpu().numpy())
-            dts.append(dt[mask].cpu().numpy())
+    preds, trues, dt_prevs, dt_skills, rep_skills = [], [], [], [], []
+    for batch in batches:
+        logits = forward_baseline_batch(model, batch, device)
+        labels = batch["label"]
+        mask = labels >= 0
+        preds.append(torch.sigmoid(logits[mask.to(device)]).cpu().numpy())
+        trues.append(labels[mask].numpy())
+        dt_prevs.append(batch["dt_prev"][mask].numpy())
+        dt_skills.append(batch["dt_skill"][mask].numpy())
+        rep_skills.append(batch["rep_skill"][mask].numpy())
+
     y_pred = np.concatenate(preds)
     y_true = np.concatenate(trues)
-    all_dt = np.concatenate(dts)
-    auc = roc_auc_score(y_true, y_pred)
-    acc = accuracy_score(y_true, y_pred.round())
-    mae = mean_absolute_error(y_true, y_pred)
-    rmse = mean_squared_error(y_true, y_pred) ** 0.5
-    long_m = all_dt > 24.0
-    auc_24 = roc_auc_score(y_true[long_m], y_pred[long_m]) if long_m.sum() > 0 else float("nan")
-    acc_24 = accuracy_score(y_true[long_m], y_pred[long_m].round()) if long_m.sum() > 0 else float("nan")
-    return auc, acc, mae, rmse, auc_24, acc_24
+    dt_p = np.concatenate(dt_prevs)
+    dt_s = np.concatenate(dt_skills)
+    rep_s = np.concatenate(rep_skills)
+
+    return {
+        "n": int(len(y_true)),
+        "AUC": float(roc_auc_score(y_true, y_pred)),
+        "ACC": float(accuracy_score(y_true, y_pred.round())),
+        "MAE": float(mean_absolute_error(y_true, y_pred)),
+        "RMSE": float(mean_squared_error(y_true, y_pred) ** 0.5),
+        "ECE": float(compute_ece(y_true, y_pred)),
+        "Brier": float(brier_score_loss(y_true, y_pred)),
+        "first_exposure": _stratum_metrics(y_true, y_pred, rep_s == 0),
+        "skill_le1h": _stratum_metrics(y_true, y_pred, (rep_s > 0) & (dt_s <= 1.0)),
+        "skill_1h_24h": _stratum_metrics(y_true, y_pred, (rep_s > 0) & (dt_s > 1.0) & (dt_s <= 24.0)),
+        "skill_gt24h": _stratum_metrics(y_true, y_pred, (rep_s > 0) & (dt_s > 24.0)),
+        "le24h": _stratum_metrics(y_true, y_pred, dt_p <= 24.0),
+        "gt24h": _stratum_metrics(y_true, y_pred, dt_p > 24.0),
+    }
+
+
+def _round_or_nan(val, ndigits=5):
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return float("nan")
+    return round(float(val), ndigits)
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description="Strictly-Causal Baseline Runner (aligned with CM-TFG)")
+    parser.add_argument("--dataset", type=str, required=True)
+    parser.add_argument("--models", type=str, default="dkt,dkt_f,dkvmn,sakt,akt,folibikt")
+    parser.add_argument("--num_epochs", type=int, default=None)
+    parser.add_argument("--batch_size", type=int, default=None)
+    parser.add_argument("--max_length", type=int, default=200)
+    parser.add_argument("--max_users", type=int, default=None)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--seeds", type=str, default=None, help="Comma-separated seeds (overrides --seed)")
+    parser.add_argument("--patience", type=int, default=8)
+    parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--out_dir", type=str, default="runs_causal/baselines")
+    parser.add_argument("--skip_existing", action="store_true", help="Resume by loading existing per-run JSON instead of retraining")
+    return parser
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--dataset", type=str, required=True)
-    parser.add_argument("--models", type=str, default="dkt,dkt_f,dkvmn,sakt,akt,folibikt")
-    parser.add_argument("--num_epochs", type=int, default=30)
-    parser.add_argument("--batch_size", type=int, default=64)
-    parser.add_argument("--max_length", type=int, default=200)
-    parser.add_argument("--lr", type=float, default=1e-3)
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--patience", type=int, default=8)
-    parser.add_argument("--out_dir", type=str, default=".")
-    args = parser.parse_args()
+    args = build_parser().parse_args()
+    device = resolve_device(args.device)
+    dcfg = DATASET_DEFAULTS.get(args.dataset, {"batch_size": 64, "num_epochs": 30})
+    num_epochs = args.num_epochs or dcfg["num_epochs"]
+    batch_size = args.batch_size or dcfg["batch_size"]
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model_names = [m.strip().lower() for m in args.models.split(",") if m.strip()]
+    seed_str = args.seeds if args.seeds is not None else str(args.seed)
+    seeds = [int(s.strip()) for s in seed_str.split(",") if s.strip()]
+
+    os.makedirs(args.out_dir, exist_ok=True)
+    json_dir = os.path.join(args.out_dir, "json")
+    os.makedirs(json_dir, exist_ok=True)
+    csv_path = os.path.join(args.out_dir, f"baseline_results_{args.dataset}.csv")
 
     rows = []
-    for m_name in model_names:
-        set_seed(args.seed)
-        train_data, val_data, test_data, num_items, num_skills = load_sequences(args.dataset, args.max_length)
-        val_batches = make_batches(val_data, args.batch_size, randomize=False)
-        test_batches = make_batches(test_data, args.batch_size, randomize=False)
+    for seed in seeds:
+        data, meta = load_baseline_dataset(
+            dataset=args.dataset,
+            max_length=args.max_length,
+            val_ratio=0.2,
+            seed=seed,
+            max_users=args.max_users,
+        )
+        val_batches = make_batches(data["val"], batch_size, shuffle=False)
+        test_batches = make_batches(data["test"], batch_size, shuffle=False)
 
-        model = build_model(m_name, num_items, num_skills, args.max_length).to(device)
-        n_params_m = sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6
-        opt = torch.optim.Adam(model.parameters(), lr=args.lr)
-        bce = nn.BCEWithLogitsLoss()
-
-        best_val_auc, best_state, wait = -1.0, None, 0
-        t_start = time.time()
-        epochs_run = 0
-        for epoch in range(1, args.num_epochs + 1):
-            epochs_run = epoch
-            model.train()
-            train_batches = make_batches(train_data, args.batch_size, randomize=True)
-            for ps, pi, pl, cs, ci, cl, dt, ds, rc in train_batches:
-                opt.zero_grad()
-                logits = model(
-                    ps.to(device), pi.to(device), pl.to(device), cs.to(device), ci.to(device),
-                    dt=dt.to(device), dt_skill=ds.to(device), rep_cnt=rc.to(device)
+        for m_name in model_names:
+            detail_path = os.path.join(json_dir, f"{args.dataset}_{m_name}_s{seed}.json")
+            if args.skip_existing and os.path.isfile(detail_path):
+                with open(detail_path, "r", encoding="utf-8") as f:
+                    detail = json.load(f)
+                test_res = detail["test"]
+                best_epoch = detail["best_epoch"]
+                best_val_auc = detail["best_val_auc"]
+                n_params_m = detail["params_m"]
+                sec_per_epoch = detail["sec_per_epoch"]
+                elapsed = detail["elapsed_sec"]
+                print(
+                    f"[RESUME] Skipping existing {args.dataset} | {m_name.upper()} | s={seed} "
+                    f"(AUC={test_res['AUC']:.5f})",
+                    flush=True,
                 )
-                mask = cl.to(device) >= 0
-                loss = bce(logits[mask], cl.to(device)[mask].float())
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 10.0)
-                opt.step()
-
-            val_auc, val_acc, *_ = evaluate(model, val_batches, device)
-            if val_auc > best_val_auc:
-                best_val_auc = val_auc
-                best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
-                wait = 0
             else:
-                wait += 1
-            print(f"[{args.dataset} | {m_name.upper()}] Epoch {epoch}/{args.num_epochs} Val AUC={val_auc:.4f} ACC={val_acc:.4f}")
-            if wait >= args.patience:
-                print(f"Early stopping {m_name.upper()} at epoch {epoch}.")
-                break
-        sec_per_epoch = (time.time() - t_start) / max(1, epochs_run)
+                set_seed(seed)
+                rng = np.random.RandomState(seed)
+                model = build_model(m_name, meta["num_items"], meta["num_skills"], args.max_length).to(device)
+                n_params_m = sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6
+                opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+                bce = nn.BCEWithLogitsLoss()
 
-        model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
-        auc, acc, mae, rmse, auc_24, acc_24 = evaluate(model, test_batches, device)
-        print(f"==> {m_name.upper()} Test ({args.dataset}): AUC={auc:.5f}, ACC={acc:.5f}, MAE={mae:.5f}, RMSE={rmse:.5f}, >24h AUC={auc_24:.4f}, >24h ACC={acc_24:.4f}, Params={n_params_m:.3f}M, EpochTime={sec_per_epoch:.2f}s\n")
-        rows.append({
-            "Dataset": args.dataset, "Model": m_name.upper(),
-            "Params_M": round(n_params_m, 3), "Sec_Epoch": round(sec_per_epoch, 2),
-            "AUC": round(auc, 5), "ACC": round(acc, 5),
-            "MAE": round(mae, 5), "RMSE": round(rmse, 5),
-            "gt24h_AUC": round(auc_24, 4), "gt24h_ACC": round(acc_24, 4),
-        })
+                best_val_auc, best_epoch, best_state, wait = -1.0, 0, None, 0
+                t_start = time.time()
+                epochs_run = 0
+                for epoch in range(1, num_epochs + 1):
+                    epochs_run = epoch
+                    model.train()
+                    train_batches = make_batches(data["train"], batch_size, shuffle=True, rng=rng)
+                    for batch in train_batches:
+                        opt.zero_grad()
+                        logits = forward_baseline_batch(model, batch, device)
+                        labels = batch["label"].to(device)
+                        mask = labels >= 0
+                        loss = bce(logits[mask], labels[mask].float())
+                        loss.backward()
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), 10.0)
+                        opt.step()
+
+                    val_res = evaluate_baseline(model, val_batches, device)
+                    is_best = val_res["AUC"] > best_val_auc
+                    if is_best:
+                        best_val_auc = val_res["AUC"]
+                        best_epoch = epoch
+                        best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
+                        wait = 0
+                    else:
+                        wait += 1
+                    print(
+                        f"[{args.dataset} | {m_name.upper()} | s={seed}] "
+                        f"Ep {epoch:02d}/{num_epochs:02d} Val AUC={val_res['AUC']:.4f} ACC={val_res['ACC']:.4f}"
+                        f"{' *' if is_best else ''}",
+                        flush=True,
+                    )
+                    if wait >= args.patience:
+                        print(f"Early stopping {m_name.upper()} at epoch {epoch} (best={best_epoch}).", flush=True)
+                        break
+
+                elapsed = time.time() - t_start
+                sec_per_epoch = elapsed / max(1, epochs_run)
+
+                model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+                test_res = evaluate_baseline(model, test_batches, device)
+                print(
+                    f"==> {m_name.upper()} Test ({args.dataset}, s={seed}): "
+                    f"AUC={test_res['AUC']:.5f} ACC={test_res['ACC']:.5f} RMSE={test_res['RMSE']:.5f} "
+                    f"ECE={test_res['ECE']:.5f} | >24h AUC={test_res['gt24h']['AUC']:.4f} "
+                    f"| skill>24h AUC={test_res['skill_gt24h']['AUC']:.4f} (ECE={test_res['skill_gt24h']['ECE']:.4f}) "
+                    f"| Params={n_params_m:.3f}M | {elapsed:.1f}s\n",
+                    flush=True,
+                )
+
+                detail = {
+                    "dataset": args.dataset,
+                    "model": m_name.upper(),
+                    "seed": seed,
+                    "device": str(device),
+                    "params_m": round(n_params_m, 4),
+                    "best_epoch": best_epoch,
+                    "best_val_auc": best_val_auc,
+                    "elapsed_sec": round(elapsed, 2),
+                    "sec_per_epoch": round(sec_per_epoch, 2),
+                    "meta": meta,
+                    "test": test_res,
+                }
+                with open(detail_path, "w", encoding="utf-8") as f:
+                    json.dump(detail, f, indent=2)
+
+            rows.append({
+                "Dataset": args.dataset,
+                "Model": m_name.upper(),
+                "Seed": seed,
+                "BestEpoch": best_epoch,
+                "Val_AUC": _round_or_nan(best_val_auc, 5),
+                "Params_M": round(n_params_m, 3),
+                "Sec_Epoch": round(sec_per_epoch, 2),
+                "AUC": _round_or_nan(test_res["AUC"], 5),
+                "ACC": _round_or_nan(test_res["ACC"], 5),
+                "MAE": _round_or_nan(test_res["MAE"], 5),
+                "RMSE": _round_or_nan(test_res["RMSE"], 5),
+                "ECE": _round_or_nan(test_res["ECE"], 5),
+                "Brier": _round_or_nan(test_res["Brier"], 5),
+                "first_exp_AUC": _round_or_nan(test_res["first_exposure"]["AUC"], 5),
+                "gt24h_AUC": _round_or_nan(test_res["gt24h"]["AUC"], 5),
+                "gt24h_ECE": _round_or_nan(test_res["gt24h"]["ECE"], 5),
+                "skill_gt24h_AUC": _round_or_nan(test_res["skill_gt24h"]["AUC"], 5),
+                "skill_gt24h_ECE": _round_or_nan(test_res["skill_gt24h"]["ECE"], 5),
+                "Sec": round(elapsed, 2),
+            })
+            pd.DataFrame(rows).to_csv(csv_path, index=False)
 
     df_res = pd.DataFrame(rows)
-    print("=== Baseline Summary ===")
-    print(df_res.to_string(index=False))
-    os.makedirs(args.out_dir, exist_ok=True)
-    df_res.to_csv(os.path.join(args.out_dir, f"baseline_results_{args.dataset}.csv"), index=False)
+    print(f"=== Causal-Aligned Baseline Summary ({args.dataset}) -> {csv_path} ===", flush=True)
+    print(df_res.to_string(index=False), flush=True)
+    if len(seeds) >= 2:
+        agg = df_res.groupby("Model", sort=False)[
+            ["AUC", "ACC", "RMSE", "ECE", "gt24h_AUC", "skill_gt24h_AUC", "skill_gt24h_ECE"]
+        ].agg(["mean", "std"])
+        print("\n=== Baseline Aggregated Mean / Std ===", flush=True)
+        print(agg.to_string(), flush=True)
 
 
 if __name__ == "__main__":

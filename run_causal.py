@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Device-agnostic training & evaluation runner for strictly causal DDKC / DDKC-TFG.
+Device-agnostic training & evaluation runner for strictly causal DDKC / CM-TFG.
 Supports CPU, CUDA, and MPS (with macOS <14 allocation check fallback to CPU).
 """
 import argparse
@@ -25,6 +25,27 @@ from data.data_process_causal import load_dataset, make_batches
 from models.model_ddkc_causal import CausalDDKC
 from models.modular.stable_learning_causal import learn_sample_weights
 
+FG_RATE_PREFIXES = (
+    "forget_gate.decay_rate",
+    "forget_gate.global_decay",
+    "forget_gate.stability_rate",
+    "forget_gate.global_stability",
+    "forget_gate.cross_scale",
+)
+
+
+def split_optimizer_params(model: CausalDDKC):
+    """Route forgetting/consolidation/cross-scale rate parameters to fg_lr; rest to base lr."""
+    fg_decay_params, base_params = [], []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if any(name.startswith(p) for p in FG_RATE_PREFIXES):
+            fg_decay_params.append(param)
+        else:
+            base_params.append(param)
+    return base_params, fg_decay_params
+
 
 def set_seed(seed: int):
     random.seed(seed)
@@ -34,27 +55,28 @@ def set_seed(seed: int):
         torch.cuda.manual_seed_all(seed)
 
 
+def _mps_is_usable() -> bool:
+    if getattr(torch.backends, "mps", None) is None or not torch.backends.mps.is_available():
+        return False
+    try:
+        q = torch.zeros(1, 1, 2, 2, device="mps")
+        _ = F.scaled_dot_product_attention(q, q, q, dropout_p=0.1)
+        return True
+    except Exception:
+        return False
+
+
 def resolve_device(requested: str = "auto") -> torch.device:
     req = (requested or "auto").lower()
     if req != "auto":
         if req == "mps":
-            try:
-                if torch.backends.mps.is_available():
-                    _ = torch.zeros(1, device="mps")
-                    return torch.device("mps")
-            except Exception:
-                return torch.device("cpu")
-            return torch.device("cpu")
+            return torch.device("mps") if _mps_is_usable() else torch.device("cpu")
         return torch.device(req)
 
     if torch.cuda.is_available():
         return torch.device("cuda")
-    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
-        try:
-            _ = torch.zeros(1, device="mps")
-            return torch.device("mps")
-        except Exception:
-            pass
+    if _mps_is_usable():
+        return torch.device("mps")
     return torch.device("cpu")
 
 
@@ -95,7 +117,7 @@ def move_batch(batch: dict, device: torch.device) -> dict:
 @torch.no_grad()
 def evaluate_model(model: CausalDDKC, batches: list, device: torch.device) -> dict:
     model.eval()
-    preds, trues, dt_prevs, dt_skills = [], [], [], []
+    preds, trues, dt_prevs, dt_skills, rep_skills = [], [], [], [], []
     for batch in batches:
         b = move_batch(batch, device)
         out = model(b)
@@ -104,11 +126,13 @@ def evaluate_model(model: CausalDDKC, batches: list, device: torch.device) -> di
         trues.append(b["label"][mask].cpu().numpy())
         dt_prevs.append(b["dt_prev"][mask].cpu().numpy())
         dt_skills.append(b["dt_skill"][mask].cpu().numpy())
+        rep_skills.append(b["rep_skill"][mask].cpu().numpy())
 
     y_pred = np.concatenate(preds)
     y_true = np.concatenate(trues)
     dt_p = np.concatenate(dt_prevs)
     dt_s = np.concatenate(dt_skills)
+    rep_s = np.concatenate(rep_skills)
 
     res = {
         "n": int(len(y_true)),
@@ -118,27 +142,28 @@ def evaluate_model(model: CausalDDKC, batches: list, device: torch.device) -> di
         "RMSE": float(mean_squared_error(y_true, y_pred) ** 0.5),
         "ECE": float(compute_ece(y_true, y_pred)),
         "Brier": float(brier_score_loss(y_true, y_pred)),
+        "first_exposure": _stratum_metrics(y_true, y_pred, rep_s == 0),
+        "skill_le1h": _stratum_metrics(y_true, y_pred, (rep_s > 0) & (dt_s <= 1.0)),
+        "skill_1h_24h": _stratum_metrics(y_true, y_pred, (rep_s > 0) & (dt_s > 1.0) & (dt_s <= 24.0)),
+        "skill_gt24h": _stratum_metrics(y_true, y_pred, (rep_s > 0) & (dt_s > 24.0)),
         "le24h": _stratum_metrics(y_true, y_pred, dt_p <= 24.0),
         "gt24h": _stratum_metrics(y_true, y_pred, dt_p > 24.0),
-        "skill_gt24h": _stratum_metrics(y_true, y_pred, dt_s > 24.0),
     }
 
     if model.use_forgetting:
-        if model.forget_gate.mode == "global":
-            lam_g = float(F.softplus(model.forget_gate.global_decay).item())
-            res["lambda_stats"] = {"min": lam_g, "mean": lam_g, "std": 0.0, "median": lam_g, "max": lam_g}
-        else:
-            lam = F.softplus(model.forget_gate.decay_rate.weight[1:]).detach().cpu().numpy().flatten()
-            res["lambda_stats"] = {
-                "min": float(lam.min()),
-                "mean": float(lam.mean()),
-                "std": float(lam.std()),
-                "median": float(np.median(lam)),
-                "max": float(lam.max()),
-            }
+        pstats = model.forget_gate.get_parameter_stats()
+        res["lambda_stats"] = pstats["lambda_stats"]
+        res["beta_stats"] = pstats["beta_stats"]
+        res["cross_alpha"] = pstats["cross_alpha"]
     else:
         res["lambda_stats"] = None
+        res["beta_stats"] = None
+        res["cross_alpha"] = None
     return res
+
+
+def _as_bool(v) -> bool:
+    return str(v).lower() == "true"
 
 
 def train_and_evaluate(args) -> dict:
@@ -157,8 +182,11 @@ def train_and_evaluate(args) -> dict:
         smoothing=5.0,
         max_users=args.max_users,
     )
-    use_fg = str(args.use_forgetting).lower() == "true"
-    use_sl = str(args.use_sl).lower() == "true"
+    use_fg = _as_bool(args.use_forgetting)
+    use_attn_decay = _as_bool(args.use_attn_decay)
+    use_state_decay = _as_bool(args.use_state_decay)
+    use_stability = _as_bool(args.use_stability)
+    use_sl = _as_bool(args.use_sl)
 
     model = CausalDDKC(
         num_items=meta["num_items"],
@@ -169,19 +197,16 @@ def train_and_evaluate(args) -> dict:
         drop_prob=args.drop_prob,
         use_forgetting=use_fg,
         forgetting_init=args.forgetting_init,
-        forgetting_mode=args.forgetting_mode,
+        stability_init=args.stability_init,
+        use_attn_decay=use_attn_decay,
+        use_state_decay=use_state_decay,
+        param_scope=args.param_scope,
+        use_stability=use_stability,
+        baseline_mode=args.baseline_mode,
         interval_mode=args.interval_mode,
     ).to(device)
 
-    fg_decay_params, base_params = [], []
-    for name, param in model.named_parameters():
-        if not param.requires_grad:
-            continue
-        if name.startswith("forget_gate.decay_rate") or name.startswith("forget_gate.global_decay"):
-            fg_decay_params.append(param)
-        else:
-            base_params.append(param)
-
+    base_params, fg_decay_params = split_optimizer_params(model)
     optimizer = torch.optim.Adam(
         [
             {"params": base_params, "lr": args.lr, "weight_decay": 0.0},
@@ -201,6 +226,13 @@ def train_and_evaluate(args) -> dict:
     wait = 0
     ckpt_path = os.path.join(args.savedir, "model.pt")
     t_start = time.time()
+
+    tag_fg = (
+        f"attn={int(use_attn_decay)},state={int(use_state_decay)},"
+        f"scope={args.param_scope},stab={int(use_stability)},base={args.baseline_mode}"
+        if use_fg
+        else "off"
+    )
 
     for epoch in range(1, args.num_epochs + 1):
         model.train()
@@ -261,14 +293,20 @@ def train_and_evaluate(args) -> dict:
         else:
             wait += 1
 
-        lam_msg = ""
+        stat_parts = []
         if val_res["lambda_stats"] is not None:
             ls = val_res["lambda_stats"]
-            lam_msg = f" | lambda(mean/std)={ls['mean']:.4f}/{ls['std']:.4f}"
+            stat_parts.append(f"lam={ls['mean']:.4f}±{ls['std']:.4f}")
+        if val_res["beta_stats"] is not None:
+            bs = val_res["beta_stats"]
+            stat_parts.append(f"beta={bs['mean']:.4f}")
+        if val_res["cross_alpha"] is not None:
+            stat_parts.append(f"alpha={val_res['cross_alpha']:.3f}")
+        stat_msg = (" | " + " ".join(stat_parts)) if stat_parts else ""
         print(
-            f"[{args.dataset} | fg={use_fg}({args.forgetting_mode}) | sl={use_sl} | s={args.seed}] "
+            f"[{args.dataset} | fg=({tag_fg}) | sl={use_sl} | s={args.seed}] "
             f"Ep {epoch:02d}/{args.num_epochs:02d} loss={total_loss / max(1, len(train_batches)):.4f} "
-            f"Val AUC={val_res['AUC']:.4f} ACC={val_res['ACC']:.4f}{' *' if is_best else ''}{lam_msg}",
+            f"Val AUC={val_res['AUC']:.4f} ACC={val_res['ACC']:.4f}{' *' if is_best else ''}{stat_msg}",
             flush=True,
         )
         if wait >= args.patience:
@@ -282,12 +320,25 @@ def train_and_evaluate(args) -> dict:
         "dataset": args.dataset,
         "seed": args.seed,
         "device": str(device),
+        "embed_size": args.embed_size,
+        "hidden_dim": args.hidden_dim,
+        "num_heads": args.num_heads,
+        "drop_prob": args.drop_prob,
+        "max_length": args.max_length,
+        "max_users": args.max_users,
+        "lr": args.lr,
+        "fg_lr": args.fg_lr,
         "use_forgetting": use_fg,
-        "forgetting_mode": args.forgetting_mode if use_fg else "none",
+        "use_attn_decay": use_attn_decay if use_fg else False,
+        "use_state_decay": use_state_decay if use_fg else False,
+        "param_scope": args.param_scope,
+        "use_stability": use_stability if use_fg else False,
+        "baseline_mode": args.baseline_mode,
+        "forgetting_init": args.forgetting_init,
+        "stability_init": args.stability_init,
         "interval_mode": args.interval_mode,
         "use_sl": use_sl,
         "loss_ratio": args.loss_ratio,
-        "forgetting_init": args.forgetting_init,
         "best_epoch": best_epoch,
         "best_val_auc": best_val_auc,
         "elapsed_sec": round(elapsed, 2),
@@ -298,15 +349,17 @@ def train_and_evaluate(args) -> dict:
         json.dump(summary, f, indent=2)
     print(
         f"==> TEST AUC={test_res['AUC']:.4f} ACC={test_res['ACC']:.4f} RMSE={test_res['RMSE']:.4f} "
-        f"ECE={test_res['ECE']:.4f} | >24h AUC={test_res['gt24h']['AUC']:.4f} "
-        f"| skill>24h AUC={test_res['skill_gt24h']['AUC']:.4f} | time={elapsed:.1f}s",
+        f"ECE={test_res['ECE']:.4f} | firstExp AUC={test_res['first_exposure']['AUC']:.4f} "
+        f"| >24h AUC={test_res['gt24h']['AUC']:.4f} "
+        f"| skill>24h AUC={test_res['skill_gt24h']['AUC']:.4f} (ECE={test_res['skill_gt24h']['ECE']:.4f}) "
+        f"| time={elapsed:.1f}s",
         flush=True,
     )
     return summary
 
 
 def build_parser():
-    p = argparse.ArgumentParser(description="Causal & Leakage-Free DDKC-TFG Runner")
+    p = argparse.ArgumentParser(description="Causal & Leakage-Free DDKC / CM-TFG Runner")
     p.add_argument("--dataset", type=str, default="assistments17")
     p.add_argument("--savedir", type=str, default="save_causal/pilot")
     p.add_argument("--device", type=str, default="auto")
@@ -320,13 +373,18 @@ def build_parser():
     p.add_argument("--num_heads", type=int, default=8)
     p.add_argument("--drop_prob", type=float, default=0.2)
     p.add_argument("--lr", type=float, default=1e-3)
-    p.add_argument("--fg_lr", type=float, default=1e-2)
+    p.add_argument("--fg_lr", type=float, default=5e-3)
     p.add_argument("--grad_clip", type=float, default=10.0)
     p.add_argument("--patience", type=int, default=8)
     p.add_argument("--use_forgetting", type=str, default="True")
+    p.add_argument("--use_attn_decay", type=str, default="True")
+    p.add_argument("--use_state_decay", type=str, default="True")
+    p.add_argument("--param_scope", type=str, default="concept", choices=["concept", "global"])
+    p.add_argument("--use_stability", type=str, default="True")
+    p.add_argument("--baseline_mode", type=str, default="dual", choices=["dual", "zero"])
     p.add_argument("--forgetting_init", type=float, default=-2.0)
-    p.add_argument("--forgetting_mode", type=str, default="adaptive", choices=["adaptive", "global", "zero_base"])
-    p.add_argument("--interval_mode", type=str, default="eff", choices=["eff", "skill", "prev"])
+    p.add_argument("--stability_init", type=float, default=-1.5)
+    p.add_argument("--interval_mode", type=str, default="skill", choices=["skill", "eff", "prev"])
     p.add_argument("--use_sl", type=str, default="True")
     p.add_argument("--loss_ratio", type=float, default=0.7)
     p.add_argument("--sl_steps", type=int, default=10)

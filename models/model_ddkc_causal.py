@@ -1,17 +1,25 @@
 # -*- coding: utf-8 -*-
 """
-Strictly causal and leakage-free DDKC-TFG architecture.
+Strictly causal and leakage-free DDKC with Coupled Dual-Stage Conceptual Memory
+Forgetting Gate (CM-TFG) using a power-law decay kernel.
 
-Key structural fixes over original models/model_ddkc.py:
+Key structural properties:
   1. Causal self-attention & inter-attention with explicit upper-triangular mask (diagonal=1),
      guaranteeing position t only attends to positions s <= t.
   2. Unidirectional LSTM with batch_first=True (prevents cross-student mixing across batch dim).
   3. Explicit response history (prev_resp) embedded into historical mastery states h_{t-1}.
   4. Pointwise B-spline KAN difficulty estimation (no cross-batch min/max normalization).
-  5. Concept-adaptive Time Forgetting Gate aligned with elapsed time dt_t from step t-1 to t
-     (or same-concept elapsed time), with learnable baseline interpolation h_base = W_b h + b_b.
-  6. Difficulty-modulated readout matching Paper Eq. (4).
+  5. CM-TFG Dual-Stage Forgetting Gate sharing concept decay parameters theta_c:
+       - Stage 1 (Retrieval-Level Elapsed-Time Decay in CausalIA): adds exact elapsed-time
+         power-law log-decay bias -lambda(c_t, c^{prev}_j) * ln(1 + max(t_t - t^{prev}_j, 0)).
+       - Stage 2 (Readout-Level Power-Law Forgetting, Repetition Consolidation & Dual Prior Baseline):
+         f_t = (1 + dt_skill_t)^{-lambda_eff_{t,c}} with first-exposure protection (n_{t,c}=0 => f_t=1)
+         and decoupled baseline h_base_t = b_{c_t} + W_g h_bar_t (causal prefix mean).
+  6. Non-bypass stable learning residual wired through y_tilde_t + Paper Eq. (4) readout.
 """
+import math
+from typing import Optional, Tuple
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -63,52 +71,226 @@ class CausalIA(nn.Module):
             nn.Linear(dim, dim),
         )
 
-    def forward(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
-        mask = _causal_mask(query.size(1), query.device)
-        attn_out, _ = self.attn(query, key, value, attn_mask=mask, need_weights=False)
+    def forward(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        seq_len = query.size(1)
+        causal_mask = _causal_mask(seq_len, query.device)
+        if attn_bias is None:
+            attn_mask = causal_mask
+        else:
+            bsz = query.size(0)
+            n_heads = self.attn.num_heads
+            bias = attn_bias.to(query.dtype).masked_fill(causal_mask.unsqueeze(0), float("-inf"))
+            attn_mask = (
+                bias.unsqueeze(1)
+                .expand(bsz, n_heads, seq_len, seq_len)
+                .reshape(bsz * n_heads, seq_len, seq_len)
+            )
+        attn_out, _ = self.attn(query, key, value, attn_mask=attn_mask, need_weights=False)
         x = self.norm1(query + self.drop(attn_out))
         x = self.norm2(x + self.drop(self.ffn(x)))
         return x
 
 
-class CausalTimeForgettingGate(nn.Module):
+class CoupledMemoryForgettingGate(nn.Module):
     """
-    Concept-adaptive exponential forgetting gate with learnable baseline state:
-        tau_t = ln(1 + max(delta_t, 0))
-        lambda_c = softplus(theta_c) > 0
-        f_t = exp(-lambda_c * tau_t)
-        h_tilde = f_t * h_prev + (1 - f_t) * (W_b h_prev + b_b)
+    Coupled Dual-Stage Conceptual Memory Forgetting Gate (CM-TFG) with Power-Law Decay Kernel.
+
+    Stage 1 (Retrieval-Level Elapsed-Time Decay in CausalIA):
+        tau_{t,j} = ln(1 + max(t_t - t^{prev}_j, 0))
+        lambda(c_t, c^{prev}_j) = lambda_{c_t}            if c^{prev}_j == c_t > 0
+                                = alpha * lambda_{c_t}    otherwise
+        attn_bias_{t,j} = -lambda(c_t, c^{prev}_j) * tau_{t,j}
+
+    Stage 2 (Readout-Level Power-Law Forgetting, Repetition Consolidation & Dual Prior Baseline):
+        lambda_c = softplus(theta_c) > 0,   beta_c = softplus(eta_c) > 0
+        lambda_eff_{t,c} = lambda_{c_t} / (1 + beta_{c_t} * ln(1 + n_{t,c}))
+        f_t = 1                                                    if n_{t,c} == 0 (first exposure)
+            = (1 + dt_skill_t)^{-lambda_eff_{t,c}}                 if n_{t,c} > 0
+        h_base_t = b_{c_t} + W_g h_bar_t
+        y_tilde_t = f_t * y_t + (1 - f_t) * h_base_t
     """
 
-    def __init__(self, num_skills: int, hidden_dim: int = 128, init_val: float = -2.0, mode: str = "adaptive"):
+    def __init__(
+        self,
+        num_skills: int,
+        hidden_dim: int = 128,
+        forgetting_init: float = -2.0,
+        stability_init: float = -1.5,
+        use_attn_decay: bool = True,
+        use_state_decay: bool = True,
+        param_scope: str = "concept",
+        use_stability: bool = True,
+        baseline_mode: str = "dual",
+    ):
         super().__init__()
-        if mode not in ("adaptive", "global", "zero_base"):
-            raise ValueError(f"Unknown forgetting mode: {mode}")
-        self.mode = mode
+        if param_scope not in ("concept", "global"):
+            raise ValueError(f"Unknown param_scope: {param_scope}")
+        if baseline_mode not in ("dual", "zero"):
+            raise ValueError(f"Unknown baseline_mode: {baseline_mode}")
+
+        self.num_skills = num_skills
+        self.hidden_dim = hidden_dim
+        self.use_attn_decay = use_attn_decay
+        self.use_state_decay = use_state_decay
+        self.param_scope = param_scope
+        self.use_stability = use_stability
+        self.baseline_mode = baseline_mode
+
+        # Concept-specific decay rate theta_c and stability rate eta_c (index 0 = padding)
         self.decay_rate = nn.Embedding(num_skills + 1, 1, padding_idx=0)
-        nn.init.constant_(self.decay_rate.weight, init_val)
+        nn.init.constant_(self.decay_rate.weight, forgetting_init)
         with torch.no_grad():
             self.decay_rate.weight[0].zero_()
-        self.global_decay = nn.Parameter(torch.tensor([init_val], dtype=torch.float32))
-        self.forget_proj = nn.Linear(hidden_dim, hidden_dim, bias=True)
 
-    def forward(self, h_prev: torch.Tensor, skill_ids: torch.Tensor, delta_t: torch.Tensor) -> torch.Tensor:
-        tau = torch.log1p(torch.clamp(delta_t, min=0.0)).unsqueeze(-1)  # [B, L, 1]
-        if self.mode == "global":
-            lam = F.softplus(self.global_decay).view(1, 1, 1).expand_as(tau)
+        self.stability_rate = nn.Embedding(num_skills + 1, 1, padding_idx=0)
+        nn.init.constant_(self.stability_rate.weight, stability_init)
+        with torch.no_grad():
+            self.stability_rate.weight[0].zero_()
+
+        # Global shared parameters (used only when param_scope == "global")
+        self.global_decay = nn.Parameter(torch.tensor([forgetting_init], dtype=torch.float32))
+        self.global_stability = nn.Parameter(torch.tensor([stability_init], dtype=torch.float32))
+
+        # Cross-concept retrieval decay multiplier alpha = softplus(cross_scale), initialized to 1.0
+        init_cross = math.log(math.e - 1.0)
+        self.cross_scale = nn.Parameter(torch.tensor([init_cross], dtype=torch.float32))
+
+        # Decoupled dual baseline: concept prior embedding b_c + student long-term projection W_g h_bar
+        self.concept_baseline = nn.Embedding(num_skills + 1, hidden_dim, padding_idx=0)
+        nn.init.normal_(self.concept_baseline.weight, mean=0.0, std=0.02)
+        with torch.no_grad():
+            self.concept_baseline.weight[0].zero_()
+        self.global_baseline = nn.Parameter(torch.zeros(1, 1, hidden_dim))
+        self.student_base_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
+
+    def _get_lambda(self, skill_ids: torch.Tensor) -> torch.Tensor:
+        valid = (skill_ids > 0).unsqueeze(-1)
+        if self.param_scope == "global":
+            lam = F.softplus(self.global_decay).view(1, 1, 1).expand(skill_ids.size(0), skill_ids.size(1), 1)
         else:
-            lam = F.softplus(self.decay_rate(skill_ids))  # [B, L, 1]
-        lam = torch.where(skill_ids.unsqueeze(-1) > 0, lam, torch.zeros_like(lam))
+            lam = F.softplus(self.decay_rate(skill_ids))
+        return torch.where(valid, lam, torch.zeros_like(lam))
 
-        f = torch.exp(-lam * tau)  # [B, L, 1], equals 1.0 exactly where delta_t == 0
-        if self.mode == "zero_base":
-            return f * h_prev
-        h_base = self.forget_proj(h_prev)
-        return f * h_prev + (1.0 - f) * h_base
+    def _get_beta(self, skill_ids: torch.Tensor) -> torch.Tensor:
+        if not self.use_stability:
+            return torch.zeros(
+                skill_ids.size(0), skill_ids.size(1), 1,
+                device=skill_ids.device, dtype=self.global_stability.dtype,
+            )
+        valid = (skill_ids > 0).unsqueeze(-1)
+        if self.param_scope == "global":
+            beta = F.softplus(self.global_stability).view(1, 1, 1).expand(skill_ids.size(0), skill_ids.size(1), 1)
+        else:
+            beta = F.softplus(self.stability_rate(skill_ids))
+        return torch.where(valid, beta, torch.zeros_like(beta))
+
+    def _get_concept_baseline(self, skill_ids: torch.Tensor) -> torch.Tensor:
+        valid = (skill_ids > 0).unsqueeze(-1)
+        if self.param_scope == "global":
+            b_c = self.global_baseline.expand(skill_ids.size(0), skill_ids.size(1), self.hidden_dim)
+        else:
+            b_c = self.concept_baseline(skill_ids)
+        return torch.where(valid, b_c, torch.zeros_like(b_c))
+
+    def compute_attn_bias(
+        self,
+        skill: torch.Tensor,
+        prev_skill: torch.Tensor,
+        time_hr: torch.Tensor,
+        prev_time_hr: torch.Tensor,
+    ) -> Optional[torch.Tensor]:
+        if not self.use_attn_decay:
+            return None
+        dt_mat = (time_hr.unsqueeze(2) - prev_time_hr.unsqueeze(1)).clamp(min=0.0)  # [B, L, L]
+        tau_mat = torch.log1p(dt_mat)
+        lam_q = self._get_lambda(skill)  # [B, L, 1]
+        alpha = F.softplus(self.cross_scale)
+        same_mask = (
+            (skill.unsqueeze(2) == prev_skill.unsqueeze(1))
+            & (skill.unsqueeze(2) > 0)
+            & (prev_skill.unsqueeze(1) > 0)
+        )
+        rate_mat = torch.where(same_mask, lam_q, alpha * lam_q)
+        return -rate_mat * tau_mat
+
+    def forward(
+        self,
+        y_t: torch.Tensor,
+        h_bar: torch.Tensor,
+        skill: torch.Tensor,
+        delta_t: torch.Tensor,
+        rep_skill: torch.Tensor,
+        active_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if not self.use_state_decay:
+            f_ones = torch.ones(y_t.size(0), y_t.size(1), 1, device=y_t.device, dtype=y_t.dtype)
+            return y_t, f_ones
+
+        lam = self._get_lambda(skill)
+        beta = self._get_beta(skill)
+        rep = torch.clamp(rep_skill, min=0.0).unsqueeze(-1)
+        lam_eff = lam / (1.0 + beta * torch.log1p(rep))
+
+        tau = torch.log1p(torch.clamp(delta_t, min=0.0)).unsqueeze(-1)
+        f_raw = torch.exp(-lam_eff * tau)  # exact power-law kernel: (1 + delta_t)^{-lam_eff}
+
+        if active_mask is None:
+            active = (rep_skill > 0) & (skill > 0)
+        else:
+            active = active_mask & (skill > 0)
+        f_t = torch.where(active.unsqueeze(-1), f_raw, torch.ones_like(f_raw))
+
+        if self.baseline_mode == "zero":
+            y_tilde = f_t * y_t
+        else:
+            b_c = self._get_concept_baseline(skill)
+            h_base = b_c + self.student_base_proj(h_bar)
+            y_tilde = f_t * y_t + (1.0 - f_t) * h_base
+
+        return y_tilde, f_t
+
+    @torch.no_grad()
+    def get_parameter_stats(self) -> dict:
+        if self.param_scope == "global":
+            lam_g = float(F.softplus(self.global_decay).item())
+            lam_stats = {"min": lam_g, "mean": lam_g, "std": 0.0, "median": lam_g, "max": lam_g}
+            if self.use_stability:
+                beta_g = float(F.softplus(self.global_stability).item())
+                beta_stats = {"min": beta_g, "mean": beta_g, "std": 0.0, "median": beta_g, "max": beta_g}
+            else:
+                beta_stats = None
+        else:
+            lam = F.softplus(self.decay_rate.weight[1:]).detach().cpu().numpy().flatten()
+            lam_stats = {
+                "min": float(lam.min()),
+                "mean": float(lam.mean()),
+                "std": float(lam.std()),
+                "median": float(torch.median(torch.from_numpy(lam)).item()),
+                "max": float(lam.max()),
+            }
+            if self.use_stability:
+                beta = F.softplus(self.stability_rate.weight[1:]).detach().cpu().numpy().flatten()
+                beta_stats = {
+                    "min": float(beta.min()),
+                    "mean": float(beta.mean()),
+                    "std": float(beta.std()),
+                    "median": float(torch.median(torch.from_numpy(beta)).item()),
+                    "max": float(beta.max()),
+                }
+            else:
+                beta_stats = None
+        cross_alpha = float(F.softplus(self.cross_scale).item()) if self.use_attn_decay else None
+        return {"lambda_stats": lam_stats, "beta_stats": beta_stats, "cross_alpha": cross_alpha}
 
 
 class CausalDDKC(nn.Module):
-    """Strictly causal DDKC with optional Adaptive Time Forgetting Gate."""
+    """Strictly causal DDKC with optional Coupled Dual-Stage Conceptual Memory Forgetting Gate (CM-TFG)."""
 
     def __init__(
         self,
@@ -120,8 +302,13 @@ class CausalDDKC(nn.Module):
         drop_prob: float = 0.2,
         use_forgetting: bool = True,
         forgetting_init: float = -2.0,
-        forgetting_mode: str = "adaptive",
-        interval_mode: str = "eff",
+        stability_init: float = -1.5,
+        use_attn_decay: bool = True,
+        use_state_decay: bool = True,
+        param_scope: str = "concept",
+        use_stability: bool = True,
+        baseline_mode: str = "dual",
+        interval_mode: str = "skill",
     ):
         super().__init__()
         if interval_mode not in ("eff", "skill", "prev"):
@@ -150,12 +337,17 @@ class CausalDDKC(nn.Module):
         self.sa_hist = CausalSA(hidden_dim, num_heads, drop_prob)
         self.lstm = nn.LSTM(hidden_dim, hidden_dim, num_layers=1, batch_first=True, bidirectional=False)
 
-        # Time forgetting gate & causal knowledge perception
-        self.forget_gate = CausalTimeForgettingGate(
+        # Coupled dual-stage forgetting gate & causal knowledge perception
+        self.forget_gate = CoupledMemoryForgettingGate(
             num_skills=num_skills,
             hidden_dim=hidden_dim,
-            init_val=forgetting_init,
-            mode=forgetting_mode,
+            forgetting_init=forgetting_init,
+            stability_init=stability_init,
+            use_attn_decay=use_attn_decay,
+            use_state_decay=use_state_decay,
+            param_scope=param_scope,
+            use_stability=use_stability,
+            baseline_mode=baseline_mode,
         )
         self.ia_kt = CausalIA(hidden_dim, num_heads, drop_prob)
 
@@ -177,14 +369,17 @@ class CausalDDKC(nn.Module):
         d_dyn = torch.sigmoid(raw)
         return d_dyn * valid_mask.unsqueeze(-1).to(d_dyn.dtype)
 
-    def _select_delta_t(self, batch: dict) -> torch.Tensor:
+    def _select_delta_t_and_mask(self, batch: dict) -> Tuple[torch.Tensor, torch.Tensor]:
         if self.interval_mode == "skill":
-            return batch["dt_skill"]
+            return batch["dt_skill"], batch["rep_skill"] > 0
         if self.interval_mode == "prev":
-            return batch["dt_prev"]
-        return torch.where(batch["dt_skill"] > 0, batch["dt_skill"], batch["dt_prev"])
+            return batch["dt_prev"], batch["prev_resp"] > 0
+        return (
+            torch.where(batch["dt_skill"] > 0, batch["dt_skill"], batch["dt_prev"]),
+            batch["prev_resp"] > 0,
+        )
 
-    def forward(self, batch: dict, pre_weight: torch.Tensor = None) -> dict:
+    def forward(self, batch: dict, pre_weight: Optional[torch.Tensor] = None) -> dict:
         item = batch["item"]
         skill = batch["skill"]
         prev_item = batch["prev_item"]
@@ -213,21 +408,44 @@ class CausalDDKC(nn.Module):
         h_in = self.sa_hist(h_in)
         h_prev, _ = self.lstm(h_in)
 
-        # 4. Adaptive Time Forgetting Gate (aligned with elapsed time up to current step t)
-        if self.use_forgetting:
-            delta_t = self._select_delta_t(batch)
-            h_tilde = self.forget_gate(h_prev, skill, delta_t)
-        else:
-            h_tilde = h_prev
+        # Causal prefix mean h_bar_t (student long-term general mastery baseline)
+        valid_hist = (prev_resp > 0).unsqueeze(-1).to(h_prev.dtype)
+        h_bar = torch.cumsum(h_prev * valid_hist, dim=1) / torch.cumsum(valid_hist, dim=1).clamp(min=1.0)
 
-        # 5. Causal knowledge perception + stable learning residual + Eq. (4) readout
-        y_t = self.ia_kt(query=e_t, key=h_tilde, value=h_tilde)
-        if pre_weight is not None:
-            h_res = h_tilde * pre_weight.view(-1, 1, 1)
+        # 4. Stage 1: Exact elapsed-time retrieval decay inside CausalIA
+        if self.use_forgetting:
+            attn_bias = self.forget_gate.compute_attn_bias(
+                skill=skill,
+                prev_skill=prev_skill,
+                time_hr=batch["time_hr"],
+                prev_time_hr=batch["prev_time_hr"],
+            )
         else:
-            h_res = h_tilde
-        mastery = self.ffn(y_t + self.dropout(F.relu(self.lin_sl(h_res))))
+            attn_bias = None
+        y_t = self.ia_kt(query=e_t, key=h_prev, value=h_prev, attn_bias=attn_bias)
+
+        # 5. Stage 2: Readout-level power-law forgetting, repetition consolidation & dual baseline
+        if self.use_forgetting:
+            delta_t, active_mask = self._select_delta_t_and_mask(batch)
+            y_tilde, f_t = self.forget_gate(
+                y_t=y_t,
+                h_bar=h_bar,
+                skill=skill,
+                delta_t=delta_t,
+                rep_skill=batch["rep_skill"],
+                active_mask=active_mask,
+            )
+        else:
+            y_tilde = y_t
+            f_t = torch.ones(y_t.size(0), y_t.size(1), 1, device=y_t.device, dtype=y_t.dtype)
+
+        # 6. Stable learning residual (uses y_tilde directly, no Stage 2 bypass) + Eq. (4) readout
+        if pre_weight is not None:
+            h_res = y_tilde * pre_weight.view(-1, 1, 1)
+        else:
+            h_res = y_tilde
+        mastery = self.ffn(y_tilde + self.dropout(F.relu(self.lin_sl(h_res))))
         logits = self.lin_out(torch.cat([mastery, e_t], dim=-1)).squeeze(-1)
         logits = logits - F.softplus(self.diff_scale) * d_dyn.squeeze(-1)
 
-        return {"logits": logits, "cell_feat": h_tilde, "d_dyn": d_dyn}
+        return {"logits": logits, "cell_feat": y_tilde, "d_dyn": d_dyn, "retention": f_t}

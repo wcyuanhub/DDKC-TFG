@@ -1,18 +1,21 @@
-# Python & macOS
+# Python, IDE & macOS
 __pycache__/
 *.py[cod]
 *.pyo
 .DS_Store
+.idea/
 
-# Training logs & new checkpoints (keep save/as09 tracked)
+# Training logs, tarballs & new checkpoints (keep save/as09 tracked)
 runs/
 runs_causal/
 save/*
 save_causal/
+save_causal_cm_tfg*/
 !save/as09/
 !save/as09/**
 *.pt
 *.log
+*.tar.gz
 
 # Large datasets (keep data/assistments09 tracked)
 data/assistments12/

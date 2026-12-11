@@ -18,7 +18,11 @@ import pandas as pd
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
-SEQ_KEYS = ("item", "skill", "prev_item", "prev_skill", "prev_resp", "d", "prev_d", "dt_prev", "dt_skill", "rep_skill", "label")
+SEQ_KEYS = (
+    "item", "skill", "prev_item", "prev_skill", "prev_resp",
+    "d", "prev_d", "dt_prev", "dt_skill", "rep_skill",
+    "time_hr", "prev_time_hr", "label",
+)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -107,6 +111,12 @@ def build_sequences(df, feats, max_length, interval="eff"):
         labels = u["correct"].values.astype(np.int64)
         ts = u["timestamp"].values.astype(np.float64) if has_ts else np.zeros(len(u), dtype=np.float64)
         dt_prev, dt_skill, rep_skill = _time_features(ts, skills)
+        if len(ts) > 0:
+            time_hr = np.clip((ts - ts[0]) / 3600.0, 0.0, None).astype(np.float32)
+            prev_time_hr = np.concatenate([[time_hr[0]], time_hr[:-1]]).astype(np.float32)
+        else:
+            time_hr = np.zeros(0, dtype=np.float32)
+            prev_time_hr = np.zeros(0, dtype=np.float32)
 
         prev_item = np.concatenate([[0], items[:-1]])
         prev_skill = np.concatenate([[0], skills[:-1]])
@@ -119,7 +129,9 @@ def build_sequences(df, feats, max_length, interval="eff"):
             "prev_resp": torch.from_numpy(prev_resp), "d": torch.from_numpy(d),
             "prev_d": torch.from_numpy(prev_d),
             "dt_prev": torch.from_numpy(dt_prev), "dt_skill": torch.from_numpy(dt_skill),
-            "rep_skill": torch.from_numpy(rep_skill), "label": torch.from_numpy(labels),
+            "rep_skill": torch.from_numpy(rep_skill),
+            "time_hr": torch.from_numpy(time_hr), "prev_time_hr": torch.from_numpy(prev_time_hr),
+            "label": torch.from_numpy(labels),
         }
         for start in range(0, len(items), max_length):
             seqs.append({k: v[start:start + max_length] for k, v in arrays.items()})
